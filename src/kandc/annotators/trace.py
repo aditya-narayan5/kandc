@@ -602,39 +602,62 @@ def _wrap_method_on_instance(
     setattr(model_instance, flag_name, True)
 
 
-def _summarize_value(val, max_elems: int = 16):
-    """Summarize a Python value/tensor into a small JSON-serializable structure."""
+def _summarize_value(val, max_elems: int = 16, small_tensor_limit: int = 10_000):
+    """Summarize a Python value/tensor into a small JSON-serializable structure.
+
+    - For small tensors (numel < small_tensor_limit), include sample + stats.
+    - For large tensors, skip CPU transfer and only include shape/dtype info.
+    (Avoiding expensive gpu to cpu transfers)
+    """
     try:
         import torch  # type: ignore
+        is_torch_tensor = isinstance(val, torch.Tensor)
     except Exception:
         torch = None
+        is_torch_tensor = False
 
-    # Torch tensor summary
-    if torch is not None and isinstance(val, torch.Tensor):  # type: ignore[attr-defined]
+    # Torch tensor summary 
+    if is_torch_tensor:  # type: ignore[attr-defined]
         try:
-            with torch.no_grad():
-                cpu = val.detach().to("cpu")
-                flat = cpu.reshape(-1)
-                numel = int(flat.numel())
-                sample = flat[:max_elems].tolist()
-                stats = None
-                try:
-                    stats = {
-                        "min": float(flat.min().item()),
-                        "max": float(flat.max().item()),
-                        "mean": float(flat.float().mean().item()),
-                    }
-                except Exception:
+            numel = val.numel()
+
+            # Only move to CPU and sample for small tensors
+            if numel < small_tensor_limit:
+                with torch.no_grad():
+                    cpu = val.detach().to("cpu")
+                    flat = cpu.reshape(-1)
+                    sample = flat[:max_elems].tolist()
+
                     stats = None
+                    try:
+                        stats = {
+                            "min": float(flat.min().item()),
+                            "max": float(flat.max().item()),
+                            "mean": float(flat.float().mean().item()),
+                        }
+                    except Exception:
+                        pass
+
+                    return {
+                        "type": "tensor",
+                        "dtype": str(cpu.dtype).replace("torch.", ""),
+                        "shape": list(cpu.shape),
+                        "strides": list(cpu.stride()),
+                        "numel": numel,
+                        "sample": sample,
+                        "stats": stats,
+                    }
+            else:
+                # Large tensor: avoid moving to CPU
                 return {
                     "type": "tensor",
-                    "dtype": str(cpu.dtype).replace("torch.", ""),
-                    "shape": list(cpu.shape),
-                    "strides": list(cpu.stride()),
+                    "dtype": str(val.dtype).replace("torch.", ""),
+                    "shape": list(val.shape),
                     "numel": numel,
-                    "sample": sample,
-                    "stats": stats,
+                    "device": str(val.device),
+                    "note": f"tensor too large to sample (> {small_tensor_limit} elements)",
                 }
+
         except Exception:
             return {"type": "tensor", "repr": repr(val)}
 
@@ -644,13 +667,13 @@ def _summarize_value(val, max_elems: int = 16):
 
     # Sequences
     if isinstance(val, (list, tuple)):
-        return {"type": "list", "items": [_summarize_value(v, max_elems) for v in val]}
+        return {"type": "list", "items": [_summarize_value(v, max_elems, small_tensor_limit) for v in val]}
 
-    # Dicts
+    # Dicts 
     if isinstance(val, dict):
         return {
             "type": "dict",
-            "items": {str(k): _summarize_value(v, max_elems) for k, v in val.items()},
+            "items": {str(k): _summarize_value(v, max_elems, small_tensor_limit) for k, v in val.items()},
         }
 
     # Fallback

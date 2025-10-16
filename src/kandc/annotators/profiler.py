@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Union, List
 from functools import wraps
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+import gc
+import atexit
+trace_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="trace_export")
+atexit.register(lambda: trace_executor.shutdown(wait=True))
 
 from ..constants import (
     KANDC_BACKEND_RUN_ENV_KEY,
@@ -152,7 +157,6 @@ class ProfilerWrapper:
             record_shapes=self._record_shapes,
             profile_memory=self._profile_memory,
             with_stack=self._with_stack,
-            on_trace_ready=lambda prof: self._save_trace(prof, method_name)
         )
         
         try:
@@ -160,6 +164,8 @@ class ProfilerWrapper:
             yield
         finally:
             profiler.stop()
+            # Once profiler.stop() is called it safe to pass profiler object to separate thread
+            trace_executor.submit(self._save_trace, profiler, method_name)
     
     def _save_trace(self, prof, method_name: str):
         """
@@ -196,6 +202,11 @@ class ProfilerWrapper:
             
             # Export Chrome trace (same as trace.py)
             prof.export_chrome_trace(str(trace_file))
+            # Don't let profiler accumulate, delete it ASAP or OOM comes your way (Yes i have crashed my collab instances with PyTorch profiler OOMs)
+            del prof
+            gc.collect()
+            # Might enable the call below once throughly verified  that this doesn't produce any regression in inference pipeline
+            # torch.cuda.empty_cache() 
             
             # Upload as artifact to backend (same pattern as trace.py)
             self._upload_trace_artifact(trace_file, trace_name, method_name, timestamp, unique_id)
